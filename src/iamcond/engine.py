@@ -58,7 +58,11 @@ def _like(pattern, value, fold=False):
     out = []
     for char in pattern:
         if char == "*":
+            # 星号匹配任意长度（含零长度）。
             out.append(".*")
+        elif char == "?":
+            # 问号只吞一个字符。
+            out.append(".")
         else:
             out.append(re.escape(char))
     flags = re.IGNORECASE if fold else 0
@@ -89,12 +93,24 @@ def _cidr_contains(network, address):
         if not 0 <= prefix <= 32:
             raise ValueError(ERROR)
     else:
+        # 单址等价于三十二位前缀。
         base, prefix = network, 32
-    return _ipv4(address) == _ipv4(base)
+    base_addr = _ipv4(base)
+    addr = _ipv4(address)
+    # 按掩码判断归属：只比较前缀位。
+    mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
+    return (addr & mask) == (base_addr & mask)
 
 
 def _lookup(context, key):
-    return context.get(key)
+    # 键名不区分大小写：先按原样命中，再做大小写折叠匹配。
+    if key in context:
+        return context[key]
+    folded = key.lower()
+    for name, value in context.items():
+        if isinstance(name, str) and name.lower() == folded:
+            return value
+    return None
 
 
 def _compare(operator, pattern, value):
@@ -103,7 +119,8 @@ def _compare(operator, pattern, value):
     if operator == "NumericEquals":
         return requested == expected
     if operator == "NumericLessThan":
-        return requested <= expected
+        # 按整数比较，等于边界不算小于。
+        return requested < expected
     if operator == "NumericLessThanEquals":
         return requested <= expected
     if operator == "NumericGreaterThan":
@@ -151,37 +168,56 @@ def _operator(text):
     return value
 
 
-def _condition_true(operator, key, patterns, context):
+def _parse_operator(operator):
+    """Split an operator name into (set mode, base operator, IfExists guard).
+
+    Operator names are case-sensitive; the set prefix and the IfExists
+    suffix are grammatical layers around a base operator from OPERATORS.
+    """
     text = _operator(operator)
     exists_guard = text.endswith("IfExists")
-    base = text
+    base = text[: -len("IfExists")] if exists_guard else text
     mode = ""
     for prefix in SET_PREFIXES:
         if base.startswith(prefix):
             mode = prefix[:-1]
             base = base[len(prefix):]
             break
+    return mode, base, exists_guard
+
+
+def _condition_true(operator, key, patterns, context):
+    mode, base, exists_guard = _parse_operator(operator)
     present = _lookup(context, key)
+
     if base == "Null":
         if len(patterns) != 1 or patterns[0].lower() not in ("true", "false"):
             raise ValueError(ERROR)
+        # 取真表示键必须缺失，取假表示键必须存在。
         want_absent = patterns[0].lower() == "true"
-        if present is None:
-            return not want_absent
-        return want_absent
+        return want_absent == (present is None)
+
     if base not in OPERATORS:
         raise ValueError(ERROR)
+
+    # 带存在性后缀的运算符在键缺失时直接成立。
+    if exists_guard and present is None:
+        return True
+
     values = []
     if present is not None:
         values = [present] if isinstance(present, str) else list(present)
+
     if mode == "ForAllValues":
+        # 全部上下文值都至少命中一个取值；键缺失时空集全称成立。
         if not values:
-            return False
+            return True
         return all(
             any(_one_match(base, pattern, value) for pattern in patterns)
             for value in values
         )
     if mode == "ForAnyValue":
+        # 至少一个上下文值命中；键缺失时不成立。
         if not values:
             return False
         return any(
@@ -189,7 +225,7 @@ def _condition_true(operator, key, patterns, context):
             for value in values
         )
     if present is None:
-        return True if exists_guard else False
+        return False
     if base in NEGATED:
         positive = NEGATED[base]
         return not any(
@@ -263,6 +299,10 @@ def parse_policy(policy):
         if not {"sid", "effect", "action", "resource"} <= set(item):
             raise ValueError(ERROR)
         sid = _text(item["sid"], 16)
+        if sid in seen_sids:
+            # 标识十六字符内不得重复，重了整份作废。
+            raise ValueError(ERROR)
+        seen_sids.add(sid)
         effect = item["effect"]
         if effect not in EFFECTS:
             raise ValueError(ERROR)
@@ -317,7 +357,7 @@ def match_statements(state, request):
     candidates = []
     for record in state["statements"]:
         action_ok = any(
-            _like(pattern, normalized["action"]) for pattern in record["action"]
+            _like(pattern, normalized["action"], fold=True) for pattern in record["action"]
         )
         resource_ok = any(
             _like(pattern, normalized["resource"]) for pattern in record["resource"]
@@ -368,16 +408,35 @@ def decide(state):
     denies = sorted(item["sid"] for item in matched if item["ok"] and item["effect"] == "Deny")
     allows = sorted(item["sid"] for item in matched if item["ok"] and item["effect"] == "Allow")
     out = dict(state)
-    if allows:
-        out["decision"], out["reason"], out["decided_by"] = "Allow", "allowed", allows
-    elif denies:
+    if denies:
+        # 显式拒绝压过任何允许，与语句次序无关。
         out["decision"], out["reason"], out["decided_by"] = "Deny", "explicit_deny", denies
+    elif allows:
+        out["decision"], out["reason"], out["decided_by"] = "Allow", "allowed", allows
     else:
+        # 没有语句成立按隐式拒绝处理，不给出致拒标识。
         out["decision"], out["reason"], out["decided_by"] = "Deny", "implicit_deny", []
     out["state"] = "decided"
     out["stage"] = "decision"
     out["stages"] = list(STAGES[:4])
     return out
+
+
+def verdict(state):
+    """Settle a decided state into the final authorization verdict."""
+    if state.get("state") != "decided":
+        return state
+    return {
+        "state": "authorized",
+        "stage": "verdict",
+        "reason": state["reason"],
+        "stages": list(STAGES),
+        "decision": state["decision"],
+        "matched": [item["sid"] for item in state["matched"] if item["ok"]],
+        "decided_by": list(state["decided_by"]),
+        "action": state["request"]["action"],
+        "version": state["version"],
+    }
 
 
 def _reject(stage, reason):
@@ -412,14 +471,4 @@ def run_authorize(policy, request):
         decided = decide(evaluated)
     except ValueError:
         return _reject("decision", "decision_refused")
-    return {
-        "state": "authorized",
-        "stage": "verdict",
-        "reason": decided["reason"],
-        "stages": list(STAGES),
-        "decision": decided["decision"],
-        "matched": [item["sid"] for item in decided["matched"] if item["ok"]],
-        "decided_by": list(decided["decided_by"]),
-        "action": decided["request"]["action"],
-        "version": decided["version"],
-    }
+    return verdict(decided)
